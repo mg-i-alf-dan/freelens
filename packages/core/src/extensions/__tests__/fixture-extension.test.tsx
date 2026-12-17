@@ -3,11 +3,13 @@
  * Licensed under MIT License. See LICENSE in root directory for more information.
  */
 
-// The unit level of the extension contract (#2451). It loads the built bundle
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+// The unit level of the extension contract. It loads the built bundle
 // of `@freelensapp/fixture-extension` — an extension written the way a
 // third-party extension is written, against the published
 // `dist/extension-api.d.ts` and with its externals mapped onto
-// `globalThis.FreelensExtensionApi` — and asserts the four things that break
+// `globalThis.FreelensExtensionApi` — and asserts the six things that break
 // silently and that a hand-written list of `toHaveProperty` calls cannot see:
 //
 //  1. instance identity of React: a hook in the extension's component only
@@ -22,7 +24,18 @@
 //     and would pass without tracking anything at all
 //  3. the lifecycle: the declarative registration reaches the host only through
 //     the registrators and `extension.register()`
-//  4. `Renderer.Util.fetch`: the API namespace reaches the host's DI container
+//  4. `Common.Util.getAppVersion()`: the API namespace reaches the host's DI
+//     container
+//  5. `Renderer.K8sApi.detailsFor` and `menuItemFor`: the helpers the
+//     declaration promises exist on the runtime namespace, and the model they
+//     take, which narrows its `kind` and `apiVersion` with `declare`, keeps the
+//     values its base class assigns
+//  6. `customResources`: the host reads the group and plural of the model
+//     class the bundle registers
+//  7. `customResourceColumns`: the registration `Renderer.K8sApi.columnsFor`
+//     builds in the bundle renders one printer column of the model's custom
+//     resource with the extension's component and hides another, in the
+//     host's details of the resource
 //
 // The bundle is loaded through a file URL rather than a static import for two
 // reasons: it throws while evaluating if the globals are not installed first
@@ -33,11 +46,10 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import * as OgreToolsInjectable from "@ogre-tools/injectable";
-import * as OgreToolsInjectableReact from "@ogre-tools/injectable-react";
+import { CustomResourceDefinition, KubeObject } from "@freelensapp/kube-object";
 import { fireEvent, render } from "@testing-library/react";
 import * as Mobx from "mobx";
-import { autorun, observable, runInAction } from "mobx";
+import { autorun, computed, observable, runInAction } from "mobx";
 import * as MobxReact from "mobx-react";
 import * as MonacoEditor from "monaco-editor";
 import React from "react";
@@ -46,8 +58,11 @@ import ReactDom from "react-dom";
 import directoryForUserDataInjectable from "../../common/app-paths/directory-for-user-data/directory-for-user-data.injectable";
 import isFlatpakPackageInjectable from "../../common/vars/is-flatpak-package.injectable";
 import { buildVersionInitializable } from "../../features/vars/build-version/common/token";
+import { extensionCustomResourceInjectionToken } from "../../renderer/components/custom-resource-definitions/extension-custom-resource-injection-token";
+import { CustomResourceDetails } from "../../renderer/components/custom-resources/details";
 import statusBarItemsInjectable from "../../renderer/components/status-bar/status-bar-items.injectable";
-import browserFetchInjectable from "../../renderer/fetch/browser-fetch.injectable";
+import { renderFor } from "../../renderer/components/test-utils/renderFor";
+import extensionShouldBeEnabledForClusterFrameInjectable from "../../renderer/extension-loader/extension-should-be-enabled-for-cluster-frame.injectable";
 import { getDiForUnitTesting } from "../../renderer/getDiForUnitTesting";
 import currentlyInClusterFrameInjectable from "../../renderer/routes/currently-in-cluster-frame.injectable";
 import { installExtensionApiGlobals } from "../../test-utils/install-extension-api-globals";
@@ -62,9 +77,12 @@ import type { LensRendererExtension } from "../lens-renderer-extension";
 
 interface FixtureBundle {
   default: new (extension: InstalledExtension) => LensRendererExtension;
-  FIXTURE_PROBE_URL: string;
   FixtureStatusBarItem: React.ComponentType;
-  activationRecord: IObservableValue<{ appVersion: string; probeStatus: number } | undefined>;
+  FixtureExampleDetails: React.ComponentType;
+  FixtureExampleMenuItem: React.ComponentType;
+  FixtureExampleTitleColumn: React.ComponentType;
+  FixtureExample: new (data: object) => { kind: string; apiVersion: string };
+  activationRecord: IObservableValue<{ appVersion: string; probeHost: string } | undefined>;
   setStatusBarItemVisible: (value: boolean) => void;
   resolvedMobxObservable: typeof observable;
   resolvedReactUseState: typeof React.useState;
@@ -106,7 +124,6 @@ const importFixtureBundle = async (): Promise<FixtureBundle> => {
 describe("extension contract, against the built fixture extension", () => {
   let di: DiContainer;
   let fixture: FixtureBundle;
-  let fetchMock: ReturnType<typeof vi.fn>;
 
   beforeEach(async () => {
     di = getDiForUnitTesting();
@@ -116,9 +133,15 @@ describe("extension contract, against the built fixture extension", () => {
     // extension instance injects it through `navigate-to-route`.
     di.override(currentlyInClusterFrameInjectable, () => false);
     di.override(directoryForUserDataInjectable, () => "/some-directory-for-user-data");
-
-    fetchMock = vi.fn(async () => ({ ok: true, status: 204 }));
-    di.override(browserFetchInjectable, () => fetchMock as never);
+    // Whether an extension is enabled for the cluster of the frame resolves
+    // from the active cluster, which this container has none of. The
+    // registrations that apply in a cluster frame only, as the columns of a
+    // custom resource do, are asserted as if the extension were enabled there.
+    di.override(extensionShouldBeEnabledForClusterFrameInjectable, () => ({
+      value: computed(() => true),
+      pending: computed(() => false),
+      invalidate: () => {},
+    }));
 
     installExtensionApiGlobals();
 
@@ -140,7 +163,7 @@ describe("extension contract, against the built fixture extension", () => {
     });
   });
 
-  // The renderer half of the singleton contract (#2450): every module an
+  // The renderer half of the singleton contract: every module an
   // extension must share rather than bundle, published under the name the rule
   // derives from its module id, and being the host's *own* instance of it. The
   // last part is why these are `toBe` against this file's own imports rather
@@ -154,12 +177,29 @@ describe("extension contract, against the built fixture extension", () => {
     ["Mobx", Mobx],
     ["MobxReact", MobxReact],
     ["MonacoEditor", MonacoEditor],
-    ["OgreToolsInjectable", OgreToolsInjectable],
-    ["OgreToolsInjectableReact", OgreToolsInjectableReact],
   ])("publishes the host's own instance of %s", (name, hostInstance) => {
     const published = Reflect.get(globalThis, "FreelensExtensionApi") as Record<string, unknown>;
 
     expect(published[name]).toBe(hostInstance);
+  });
+
+  it("publishes no singleton besides those", () => {
+    // The host's DI library stays internal: the container is not shared with
+    // extensions, so an extension that wants injection bundles its own copy.
+    const published = Reflect.get(globalThis, "FreelensExtensionApi") as Record<string, unknown>;
+
+    expect(Object.keys(published).sort()).toEqual([
+      "Common",
+      "Mobx",
+      "MobxReact",
+      "MonacoEditor",
+      "React",
+      "ReactDom",
+      "ReactJsxRuntime",
+      "Renderer",
+    ]);
+    expect(published).not.toHaveProperty("OgreToolsInjectable");
+    expect(published).not.toHaveProperty("OgreToolsInjectableReact");
   });
 
   it("shares the host's singletons by identity, not by shape", () => {
@@ -198,8 +238,113 @@ describe("extension contract, against the built fixture extension", () => {
       disposeObserver?.();
     });
 
+    it("builds its detail and menu registrations with the helpers of Renderer.K8sApi", () => {
+      // The helpers run in the extension's field initializers, through the
+      // namespace the bundle read off the global, so a helper the declaration
+      // promises and the runtime lacks fails the construction above.
+      expect(extension.kubeObjectDetailItems).toEqual([
+        {
+          kind: "FixtureExample",
+          apiVersions: ["fixture.freelens.app/v1alpha1"],
+          components: { Details: fixture.FixtureExampleDetails },
+        },
+      ]);
+      expect(extension.kubeObjectMenuItems).toEqual([
+        {
+          kind: "FixtureExample",
+          apiVersions: ["fixture.freelens.app/v1alpha1"],
+          components: { MenuItem: fixture.FixtureExampleMenuItem },
+        },
+      ]);
+    });
+
+    it("builds its column registration with the helper of Renderer.K8sApi", () => {
+      expect(extension.customResourceColumns).toEqual([
+        {
+          kind: "FixtureExample",
+          apiVersions: ["fixture.freelens.app/v1alpha1"],
+          columns: { Title: { Render: fixture.FixtureExampleTitleColumn }, Active: { hidden: true } },
+        },
+      ]);
+    });
+
+    it("renders and hides the printer columns of its custom resource in the host's details", () => {
+      const crd = new CustomResourceDefinition({
+        apiVersion: "apiextensions.k8s.io/v1",
+        kind: "CustomResourceDefinition",
+        metadata: {
+          name: "fixtureexamples.fixture.freelens.app",
+          selfLink: "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/fixtureexamples.fixture.freelens.app",
+          uid: "fixtureexamples-uid",
+          resourceVersion: "1",
+        },
+        spec: {
+          group: "fixture.freelens.app",
+          scope: "Namespaced",
+          names: { kind: "FixtureExample", plural: "fixtureexamples", singular: "fixtureexample" },
+          versions: [
+            {
+              name: "v1alpha1",
+              served: true,
+              storage: true,
+              additionalPrinterColumns: [
+                { name: "Title", jsonPath: ".spec.title", type: "string" },
+                { name: "Active", jsonPath: ".spec.active", type: "boolean" },
+              ],
+            },
+          ],
+        },
+      });
+      const object = new KubeObject({
+        apiVersion: "fixture.freelens.app/v1alpha1",
+        kind: "FixtureExample",
+        metadata: {
+          name: "fixture",
+          namespace: "default",
+          selfLink: "/apis/fixture.freelens.app/v1alpha1/namespaces/default/fixtureexamples/fixture",
+          uid: "fixture-uid",
+          resourceVersion: "1",
+        },
+        spec: { title: "Some title", active: true },
+      } as never);
+
+      const result = renderFor(di)(<CustomResourceDetails crd={crd} object={object} />);
+
+      // The extension's component, rendered on the host's React with the
+      // object, the value and the column.
+      expect(result.getByTestId("fixture-example-column")).toHaveTextContent("Title of fixture: Some title");
+      expect(result.queryByText("Active")).not.toBeInTheDocument();
+    });
+
+    it("keeps the kind and apiVersion of a model that narrows them with declare", () => {
+      // `declare` emits nothing. A plain field in its place would be defined
+      // after the base constructor assigned the object's data, and reset both.
+      const object = new fixture.FixtureExample({
+        apiVersion: "fixture.freelens.app/v1alpha1",
+        kind: "FixtureExample",
+        metadata: {
+          name: "fixture",
+          namespace: "default",
+          selfLink: "/apis/fixture.freelens.app/v1alpha1/namespaces/default/fixtureexamples/fixture",
+        },
+      });
+
+      expect(object.kind).toBe("FixtureExample");
+      expect(object.apiVersion).toBe("fixture.freelens.app/v1alpha1");
+    });
+
     it("shows the extension's declarative registration in the host", () => {
       expect(statusBarItems.right.map((item) => item.origin)).toContain(EXTENSION_NAME);
+    });
+
+    it("registers its custom resources with the host, read from the model class", () => {
+      const registered = di
+        .injectMany(extensionCustomResourceInjectionToken)
+        .map(({ group, plural, extensionName }) => ({ group, plural, extensionName }));
+
+      expect(registered).toEqual([
+        { group: "fixture.freelens.app", plural: "fixtureexamples", extensionName: EXTENSION_NAME },
+      ]);
     });
 
     it("reacts to an observable the extension created, through the host's own mobx", () => {
@@ -245,16 +390,12 @@ describe("extension contract, against the built fixture extension", () => {
         dispose();
       });
 
-      it("reaches the host's HTTP client through Renderer.Util.fetch", () => {
-        expect(fetchMock).toHaveBeenCalledWith(fixture.FIXTURE_PROBE_URL);
-      });
-
       it("reaches the host's DI container through Common.Util", () => {
-        expect(fixture.activationRecord.get()).toEqual({ appVersion: "1.2.3", probeStatus: 204 });
+        expect(fixture.activationRecord.get()).toEqual({ appVersion: "1.2.3", probeHost: "fixture.invalid" });
       });
 
       it("notifies the host of the change it made to its own observable", () => {
-        expect(recorded).toEqual([undefined, { appVersion: "1.2.3", probeStatus: 204 }]);
+        expect(recorded).toEqual([undefined, { appVersion: "1.2.3", probeHost: "fixture.invalid" }]);
       });
     });
   });

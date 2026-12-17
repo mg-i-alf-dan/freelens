@@ -1,11 +1,11 @@
 /**
  * Copyright (c) Freelens Authors. All rights reserved.
- * Copyright (c) OpenLens Authors. All rights reserved.
  * Licensed under MIT License. See LICENSE in root directory for more information.
  */
 
 import { screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import userPreferencesStateInjectable from "../../../../../features/user-preferences/common/state.injectable";
 import { getDiForUnitTesting } from "../../../../getDiForUnitTesting";
 import { renderFor } from "../../../test-utils/renderFor";
@@ -75,6 +75,7 @@ describe("LogControls", () => {
     expect(userPreferencesState.logViewerPreferences).toEqual({
       showTimestamps: true,
       showWordWrap: true,
+      maxCombinedLogsPods: 20,
     });
   });
 
@@ -86,6 +87,7 @@ describe("LogControls", () => {
     expect(userPreferencesState.logViewerPreferences).toEqual({
       showTimestamps: false,
       showWordWrap: false,
+      maxCombinedLogsPods: 20,
     });
   });
 
@@ -111,6 +113,7 @@ describe("LogControls", () => {
     expect(userPreferencesState.logViewerPreferences).toEqual({
       showTimestamps: false,
       showWordWrap: true,
+      maxCombinedLogsPods: 20,
     });
     expect(reloadLogsSpy).toHaveBeenCalledTimes(1);
   });

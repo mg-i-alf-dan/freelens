@@ -6,10 +6,10 @@
 
 import assert from "node:assert";
 import { parseKubeApi } from "@freelensapp/kube-api";
-import { KubeStatus } from "@freelensapp/kube-object";
-import { includes, isAbortError, object, rejectPromiseBy, waitUntilDefined } from "@freelensapp/utilities";
+import { isKubeStatusData, KubeStatus } from "@freelensapp/kube-object";
+import { isAbortError, noop, object, rejectPromiseBy, waitUntilDefined } from "@freelensapp/utilities";
 import autoBind from "auto-bind";
-import { action, computed, makeObservable, observable, reaction } from "mobx";
+import { action, computed, observable, reaction } from "mobx";
 import { ItemStore } from "../item.store";
 
 import type { FetchRequestInit as RequestInit } from "@freelensapp/json-api";
@@ -23,12 +23,13 @@ import type {
 } from "@freelensapp/kube-api";
 import type { KubeJsonApiDataFor, KubeObject } from "@freelensapp/kube-object";
 import type { Logger } from "@freelensapp/logger";
+import type { PartialDeep } from "@freelensapp/type-fest";
 import type { Disposer } from "@freelensapp/utilities";
 
 import type { Patch } from "rfc6902";
-import type { PartialDeep } from "type-fest";
 
 import type { ClusterContext } from "../../renderer/cluster-frame-context/cluster-frame-context";
+import type { WatchReconnect } from "./watch-reconnect";
 
 export type OnLoadFailure = (error: unknown) => void;
 
@@ -82,6 +83,7 @@ export interface StatusProvider<K> {
 
 export interface KubeObjectStoreOptions {
   limit?: number;
+  /** The most items kept after a watch event; unlimited when not set. */
   bufferSize?: number;
 }
 
@@ -93,7 +95,38 @@ export type JsonPatch = Patch;
 export interface KubeObjectStoreDependencies {
   readonly context: ClusterContext;
   readonly logger: Logger;
+
+  /**
+   * Decides when a failed watch starts again. Without it a failed watch
+   * starts again after 5 seconds.
+   */
+  readonly watchReconnect?: WatchReconnect;
 }
+
+interface ItemLookups<K> {
+  readonly byId: Map<string, K>;
+  readonly byPath: Map<string, K>;
+}
+
+// The first item of each id and of each self link, as a `find` over the items
+// returns it.
+const indexItems = <K extends KubeObject>(items: readonly K[]): ItemLookups<K> => {
+  const lookups: ItemLookups<K> = { byId: new Map(), byPath: new Map() };
+
+  for (const item of items) {
+    const id = item.getId();
+
+    if (!lookups.byId.has(id)) {
+      lookups.byId.set(id, item);
+    }
+
+    if (!lookups.byPath.has(item.selfLink)) {
+      lookups.byPath.set(item.selfLink, item);
+    }
+  }
+
+  return lookups;
+};
 
 export class KubeObjectStore<
   K extends KubeObject = KubeObject,
@@ -104,6 +137,19 @@ export class KubeObjectStore<
   public readonly bufferSize: number;
 
   private readonly loadedNamespaces = observable.box<string[]>();
+  private readonly watchingController = new AbortController();
+
+  // What `loadErrors` returns, and the load they are from: a load that a newer
+  // one has replaced reports to its caller, but adds nothing here.
+  private readonly lastLoadErrors = observable.array<Error>([], { deep: false });
+  private currentLoad: object | undefined;
+
+  // Lookups by id and self link run once per row of a list (its menu), once
+  // per warning of the cluster overview, and from details and logs. Kept
+  // alive, so that the index is built once per change of the items, and only
+  // for a store that is looked up in at all: a computed nobody reads is never
+  // evaluated.
+  private readonly lookups = computed(() => indexItems(this.items), { keepAlive: true });
 
   constructor(
     protected readonly dependencies: KubeObjectStoreDependencies,
@@ -112,26 +158,60 @@ export class KubeObjectStore<
   ) {
     super();
     this.limit = opts?.limit;
-    this.bufferSize = opts?.bufferSize ?? 50_000;
+    this.bufferSize = opts?.bufferSize ?? Infinity;
 
-    makeObservable(this);
     autoBind(this);
     this.bindWatchEventsUpdater();
   }
 
   // TODO: Circular dependency: KubeObjectStore -> ClusterFrameContext -> NamespaceStore -> KubeObjectStore
   @computed get contextItems(): K[] {
-    const namespaces = this.dependencies.context.contextNamespaces;
+    const namespaces = new Set(this.dependencies.context.contextNamespaces);
 
     return this.items.filter((item) => {
       const itemNamespace = item.getNs();
 
-      return !itemNamespace /* cluster-wide */ || namespaces.includes(itemNamespace);
+      return !itemNamespace /* cluster-wide */ || namespaces.has(itemNamespace);
     });
   }
 
   getTotalCount(): number {
     return this.contextItems.length;
+  }
+
+  /**
+   * The errors of the last load of the store, observable: one for each list
+   * that failed, such as one namespace of several that the user may not read.
+   * Each is an `Error` whose `cause` is what the request rejected with.
+   *
+   * A load replaces them when it starts, so a load that succeeds clears them,
+   * and so does a change of the selected namespaces, which loads the store
+   * again. An aborted load, or one that a newer load has replaced, adds none.
+   * A failed list of a watch that lists again adds its error until a list
+   * succeeds or the subscription of the watch ends.
+   *
+   * Unlike `failedLoading`, which a load reporting through `onLoadFailure`
+   * leaves `false`, it holds the errors of every load: with `onLoadFailure`
+   * each error the callback gets, without it the one error the load failed
+   * with.
+   */
+  @computed get loadErrors(): readonly Error[] {
+    return this.lastLoadErrors.slice();
+  }
+
+  @action
+  private addLoadError(error: unknown) {
+    const loadError =
+      error instanceof Error ? error : new Error(`Failed to load ${this.api.apiBase}`, { cause: error });
+
+    if (!this.lastLoadErrors.includes(loadError)) {
+      this.lastLoadErrors.push(loadError);
+    }
+  }
+
+  @action
+  private removeLoadError(error: Error) {
+    this.lastLoadErrors.remove(error);
   }
 
   get query(): KubeApiQueryParams {
@@ -148,7 +228,13 @@ export class KubeObjectStore<
     const namespaces = [namespace].flat();
 
     if (namespaces.length) {
-      return this.items.filter((item) => includes(namespaces, item.getNs()));
+      const selected = new Set(namespaces);
+
+      return this.items.filter((item) => {
+        const itemNamespace = item.getNs();
+
+        return itemNamespace !== undefined && selected.has(itemNamespace);
+      });
     }
 
     if (!strict) {
@@ -159,7 +245,7 @@ export class KubeObjectStore<
   }
 
   getById(id: string): K | undefined {
-    return this.items.find((item) => item.getId() === id);
+    return this.lookups.get().byId.get(id);
   }
 
   getByName(name: string, namespace?: string): K | undefined {
@@ -180,7 +266,7 @@ export class KubeObjectStore<
   }
 
   getByPath(path: string): K | undefined {
-    return this.items.find((item) => item.selfLink === path);
+    return this.lookups.get().byPath.get(path);
   }
 
   getByLabel(labels: string[] | Partial<Record<string, string>>): K[] {
@@ -213,6 +299,16 @@ export class KubeObjectStore<
         try {
           return (await res) ?? [];
         } catch (error) {
+          // An aborted request (e.g. the view unmounted before the list
+          // arrived) is not a real failure -- let it propagate so the
+          // abort-aware catch in `loadAll` can no-op on it instead of
+          // surfacing a spurious "Failed to load" error and blanking the list.
+          // The signal is checked too, for an error raised after the abort
+          // that does not carry the AbortError name.
+          if (isAbortError(error) || reqInit?.signal?.aborted) {
+            throw error;
+          }
+
           onLoadFailure(new Error(`Failed to load ${this.api.apiBase}`, { cause: error }));
 
           // reset the store because we are loading all, so that nothing is displayed
@@ -236,10 +332,20 @@ export class KubeObjectStore<
     for (const result of results) {
       switch (result.status) {
         case "fulfilled":
-          res.push(...(result.value ?? []));
+          // Not push(...items): spreading passes every item as an argument, and a namespace with
+          // more than about 125,000 objects of a kind exceeds what a call takes.
+          for (const item of result.value ?? []) {
+            res.push(item);
+          }
           break;
 
         case "rejected":
+          // See the cluster-scoped branch above: an aborted request must
+          // propagate, not be reported through onLoadFailure.
+          if (isAbortError(result.reason) || reqInit?.signal?.aborted) {
+            throw result.reason;
+          }
+
           if (onLoadFailure) {
             onLoadFailure(new Error(`Failed to load ${this.api.apiBase}`, { cause: result.reason }));
           } else {
@@ -266,8 +372,25 @@ export class KubeObjectStore<
     namespaces ??= this.dependencies.context.contextNamespaces;
     this.isLoading = true;
 
+    const load = {};
+    const isCurrentLoad = () => this.currentLoad === load && !reqInit?.signal?.aborted;
+
+    this.currentLoad = load;
+    this.lastLoadErrors.clear();
+
+    // Only when given: without a callback, loadItems throws on a failed list.
+    const reportLoadFailure =
+      onLoadFailure &&
+      ((error: unknown) => {
+        if (isCurrentLoad()) {
+          this.addLoadError(error);
+        }
+
+        onLoadFailure(error);
+      });
+
     try {
-      const items = await this.loadItems({ namespaces, reqInit, onLoadFailure });
+      const items = await this.loadItems({ namespaces, reqInit, onLoadFailure: reportLoadFailure });
 
       this.mergeItems(items, { merge, namespaces });
 
@@ -287,6 +410,11 @@ export class KubeObjectStore<
       }
 
       console.warn("[KubeObjectStore] loadAll failed", this.api.apiBase, error);
+
+      if (isCurrentLoad()) {
+        this.addLoadError(new Error(`Failed to load ${this.api.apiBase}`, { cause: error }));
+      }
+
       this.resetOnError(error);
       this.failedLoading = true;
     } finally {
@@ -387,13 +515,7 @@ export class KubeObjectStore<
   }
 
   private postUpdate(newItem: K): K {
-    const index = this.items.findIndex((item) => item.getId() === newItem.getId());
-
-    if (index < 0) {
-      this.items.push(newItem);
-    } else {
-      this.items[index] = newItem;
-    }
+    this.putItem(newItem);
 
     return newItem;
   }
@@ -479,7 +601,29 @@ export class KubeObjectStore<
     );
   }
 
+  /**
+   * Ends every watch of the store and refuses new ones, for a store whose API
+   * is gone: a watch of a resource the cluster no longer serves only fails.
+   */
+  stopWatching(): void {
+    this.watchingController.abort();
+  }
+
   subscribe({ onLoadFailure, abortController = new AbortController() }: KubeObjectStoreSubscribeParams = {}): Disposer {
+    if (abortController.signal.aborted || this.watchingController.signal.aborted) {
+      // The subscriber went away before it subscribed, e.g. a view that
+      // unmounted while its list was loading, or the store stopped watching.
+      // A watch started now would outlive it.
+      return noop;
+    }
+
+    // The listener goes when the subscriber's watch ends, so that a store that
+    // keeps watching does not collect one for every subscription it had.
+    this.watchingController.signal.addEventListener("abort", () => abortController.abort(), {
+      once: true,
+      signal: abortController.signal,
+    });
+
     if (this.api.isNamespaced) {
       void (async () => {
         try {
@@ -512,17 +656,104 @@ export class KubeObjectStore<
     }
 
     let timedRetry: NodeJS.Timeout;
-    const startNewWatch = () =>
+    let cancelReconnect: Disposer | undefined;
+    // Failures in a row since the watch last connected.
+    let failures = 0;
+    // The resourceVersion of the last watch that failed with a 500 Status.
+    let statusFailedFrom: string | undefined;
+    // The error of a failed list, kept until a list succeeds.
+    let reloadError: Error | undefined;
+    const signal = abortController.signal;
+    const { watchReconnect } = this.dependencies;
+
+    // The error belongs to the watch: when its subscription ends, no list will
+    // succeed to remove it, and the callbacks below return on the abort.
+    signal.addEventListener(
+      "abort",
+      () => {
+        if (reloadError) {
+          this.removeLoadError(reloadError);
+          reloadError = undefined;
+        }
+      },
+      { once: true },
+    );
+
+    const retryLater = (restart: () => void = startNewWatch) => {
+      clearTimeout(timedRetry);
+      cancelReconnect?.();
+      failures += 1;
+
+      if (watchReconnect) {
+        cancelReconnect = watchReconnect.schedule(restart, failures);
+      } else {
+        timedRetry = setTimeout(restart, 5000);
+      }
+    };
+
+    // A new list gives a resourceVersion the API server still has. Only a list
+    // that succeeded replaces the items: the storage may still be failing,
+    // and loadAll would empty the store on a failed list, as a view that
+    // cannot load shows nothing, while the watch has only lost its place.
+    // A failed list is retried as a failed watch is, and reported once until a
+    // list succeeds, so that the subscriber does not collect one per retry.
+    const reloadAndWatch = () => {
+      if (signal.aborted) return;
+
+      const namespaces = namespace ? [namespace] : this.dependencies.context.contextNamespaces;
+
+      void this.loadItems({ namespaces, reqInit: { signal } }).then(
+        (items) => {
+          if (signal.aborted) return;
+
+          if (reloadError) {
+            this.removeLoadError(reloadError);
+            reloadError = undefined;
+          }
+
+          this.mergeItems(items, { merge: Boolean(namespace), namespaces });
+          startNewWatch();
+        },
+        (error: unknown) => {
+          if (signal.aborted || isAbortError(error)) return;
+
+          if (!reloadError) {
+            reloadError = new Error(`Failed to load ${this.api.apiBase}`, { cause: error });
+            opts.onLoadFailure?.(reloadError);
+          }
+
+          // Again after each failure, for a load of the store that cleared it meanwhile.
+          this.addLoadError(reloadError);
+
+          retryLater(reloadAndWatch);
+        },
+      );
+    };
+
+    const onConnect = () => {
+      failures = 0;
+      statusFailedFrom = undefined;
+      watchReconnect?.connected();
+    };
+
+    const startNewWatch = () => {
+      // A retry or a reload scheduled before the abort must not start a
+      // watch the subscriber can no longer stop.
+      if (signal.aborted) return;
+
       this.api.watch({
         namespace,
         abortController,
         callback,
+        onConnect,
       });
-
-    const signal = abortController.signal;
+    };
 
     const callback: KubeApiWatchCallback<D> = (data, error) => {
-      if (!this.isLoaded || (error as Record<string, unknown> | null)?.type === "aborted") return;
+      // The fetch of an aborted watch rejects with a DOMException, which is
+      // not the `{ type: "aborted" }` shape node-fetch used; without checking
+      // the signal the abort would be retried.
+      if (signal.aborted || !this.isLoaded || (error as Record<string, unknown> | null)?.type === "aborted") return;
 
       if (error instanceof Response) {
         if (error.status === 404 || error.status === 401) {
@@ -530,75 +761,122 @@ export class KubeObjectStore<
           return;
         }
 
-        // not sure what to do, best to retry
-        clearTimeout(timedRetry);
-        timedRetry = setTimeout(startNewWatch, 5000);
+        if (error.status === 410) {
+          // resourceVersion has gone, a retry with it can never succeed
+          retryLater(reloadAndWatch);
+        } else if (error.status === 500) {
+          // Storage that cannot tell a compacted revision apart, such as kine
+          // (k3s) or k8s-dqlite (MicroK8s), makes the API server answer a watch
+          // from a revision it no longer has with a 500 instead of a 410, and
+          // the same resourceVersion then fails on every retry. Such a 500 has
+          // a Status body. A 500 freelens-proxy sends itself while the cluster
+          // is unreachable is plain text: keep the retry for it, as a list
+          // failing then would empty the store. A 500 Status can be transient
+          // too, a timeout of the storage for example, when a list would fail
+          // as well: list again only when it repeats for the same
+          // resourceVersion.
+          void error
+            .json()
+            .catch(() => undefined)
+            .then((body) => {
+              if (signal.aborted) return;
+
+              const resourceVersion = this.api.getResourceVersion(namespace);
+              const repeated = isKubeStatusData(body) && resourceVersion === statusFailedFrom;
+
+              if (isKubeStatusData(body)) statusFailedFrom = resourceVersion;
+              retryLater(repeated ? reloadAndWatch : startNewWatch);
+            });
+        } else {
+          // not sure what to do, best to retry
+          retryLater();
+        }
       } else if (error instanceof KubeStatus && error.code === 410) {
         clearTimeout(timedRetry);
         // resourceVersion has gone, let's try to reload
-        timedRetry = setTimeout(() => {
-          void (
-            namespace
-              ? this.loadAll({ namespaces: [namespace], reqInit: { signal }, ...opts })
-              : this.loadAll({ merge: false, reqInit: { signal }, ...opts })
-          ).then(startNewWatch);
-        }, 1000);
+        timedRetry = setTimeout(reloadAndWatch, 1000);
       } else if (error) {
         // not sure what to do, best to retry
-        clearTimeout(timedRetry);
-        timedRetry = setTimeout(startNewWatch, 5000);
+        retryLater();
       }
 
       if (data) {
+        // Also for an API whose `watch` does not call `onConnect`.
+        failures = 0;
+        statusFailedFrom = undefined;
         this.eventsBuffer.push(data);
       }
     };
 
-    signal.addEventListener("abort", () => clearTimeout(timedRetry));
+    signal.addEventListener("abort", () => {
+      clearTimeout(timedRetry);
+      cancelReconnect?.();
+    });
     startNewWatch();
   }
 
   @action
   protected updateFromEventsBuffer() {
-    const items = this.getItems();
+    const events = this.eventsBuffer.clear();
 
-    for (const event of this.eventsBuffer.clear()) {
-      if (event.type === "ERROR") {
-        continue;
-      }
+    if (!events.length) return;
+
+    // Build once per flush, so direct array writes, reloads and resets cannot
+    // leave a stale index. Tombstones keep later indices valid after a delete.
+    const items: (K | undefined)[] = this.getItems();
+    const indexByUid = new Map(items.map((item, index) => [item!.getId(), index]));
+    let changed = false;
+    let needsSort = false;
+
+    for (const event of events) {
+      if (event.type === "ERROR") continue;
 
       try {
         const { type, object } = event;
+        const uid = object.metadata?.uid;
 
-        if (!object.metadata?.uid) {
+        if (!uid) {
           this.dependencies.logger.warn("[KUBE-STORE]: watch event did not have defined .metadata.uid, skipping", {
             event,
           });
-          // Other parts of the code will break if this happens
           continue;
         }
 
-        const index = items.findIndex((item) => item.getId() === object.metadata.uid);
-        const item = items[index];
+        const index = indexByUid.get(uid);
+        const item = index === undefined ? undefined : items[index];
 
         switch (type) {
           case "ADDED":
-
-          // fallthrough
           case "MODIFIED": {
+            // Kubernetes versions are opaque: equality alone identifies a
+            // replay. Do not construct and bind another copy of the same object.
+            if (
+              item &&
+              object.metadata.resourceVersion &&
+              item.metadata.resourceVersion === object.metadata.resourceVersion
+            ) {
+              break;
+            }
+
             const newItem = new this.api.objectConstructor(object);
 
-            if (!item) {
+            if (index === undefined) {
+              indexByUid.set(uid, items.length);
               items.push(newItem);
+              needsSort = true;
             } else {
+              needsSort ||= this.sortKeyChanged(item!, newItem);
               items[index] = newItem;
             }
 
+            changed = true;
             break;
           }
           case "DELETED":
-            if (item) {
-              items.splice(index, 1);
+            if (index !== undefined) {
+              items[index] = undefined;
+              indexByUid.delete(uid);
+              changed = true;
             }
             break;
         }
@@ -607,7 +885,10 @@ export class KubeObjectStore<
       }
     }
 
-    // update items
-    this.items.replace(this.sortItems(items.slice(-this.bufferSize)));
+    if (changed) {
+      const retained = items.filter((item): item is K => item !== undefined).slice(-this.bufferSize);
+
+      this.items.replace(needsSort ? this.sortItems(retained) : retained);
+    }
   }
 }

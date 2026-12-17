@@ -7,16 +7,15 @@ import { loggerInjectionToken } from "@freelensapp/logger";
 import { showErrorNotificationInjectable, showInfoNotificationInjectable } from "@freelensapp/notifications";
 import { getInjectable } from "@ogre-tools/injectable";
 import { when } from "mobx";
-import readJsonFileInjectable from "../../../../common/fs/read-json-file.injectable";
-import joinPathsInjectable from "../../../../common/path/join-paths.injectable";
 import { ExtensionInstallationState } from "../../../../extensions/extension-installation-state-store/extension-installation-state-store";
 import extensionInstallationStateStoreInjectable from "../../../../extensions/extension-installation-state-store/extension-installation-state-store.injectable";
 import extensionLoaderInjectable from "../../../../extensions/extension-loader/extension-loader.injectable";
 import { extensionDisplayName } from "../../../../extensions/lens-extension";
-import activateInstalledBuildInjectable from "../../../../features/extensions/installer/common/activate-installed-build.injectable";
-import { manifestFilename, validateExtensionManifest } from "../../../../features/extensions/installer/common/manifest";
+import requestActivateInstalledBuildInjectable from "../../../../features/extensions/installer/renderer/request-activate-installed-build.injectable";
+import requestExtensionDirectoryManifestInjectable from "../../../../features/extensions/installer/renderer/request-directory-manifest.injectable";
 import confirmInjectable from "../../confirm-dialog/confirm.injectable";
 import { getMessageFromError } from "../get-message-from-error/get-message-from-error";
+import { disabledForReinstallNote, installFailureSubject } from "./disabled-for-reinstall";
 
 export type InstallFromDirectory = (directory: string) => Promise<void>;
 
@@ -33,10 +32,9 @@ const installFromDirectoryInjectable = getInjectable({
 
   instantiate: (di): InstallFromDirectory => {
     const extensionLoader = di.inject(extensionLoaderInjectable);
-    const activateInstalledBuild = di.inject(activateInstalledBuildInjectable);
+    const requestActivateInstalledBuild = di.inject(requestActivateInstalledBuildInjectable);
     const installStateStore = di.inject(extensionInstallationStateStoreInjectable);
-    const readJsonFile = di.inject(readJsonFileInjectable);
-    const joinPaths = di.inject(joinPathsInjectable);
+    const requestExtensionDirectoryManifest = di.inject(requestExtensionDirectoryManifestInjectable);
     const confirm = di.inject(confirmInjectable);
     const showInfoNotification = di.inject(showInfoNotificationInjectable);
     const showErrorNotification = di.inject(showErrorNotificationInjectable);
@@ -46,15 +44,14 @@ const installFromDirectoryInjectable = getInjectable({
       const dispose = installStateStore.startPreInstall();
 
       try {
-        const manifestPath = joinPaths(directory, manifestFilename);
-        let manifest;
+        // Main reads and validates `package.json` of the directory: reading a
+        // file needs Node.
+        const read = await requestExtensionDirectoryManifest(directory);
 
-        try {
-          manifest = validateExtensionManifest(await readJsonFile(manifestPath));
-        } catch (error) {
-          const message = getMessageFromError(error);
+        if (!read.callWasSuccessful) {
+          const message = read.error;
 
-          logger.info(`[EXTENSION-INSTALL]: ${directory} is not an extension: ${message}`, { error });
+          logger.info(`[EXTENSION-INSTALL]: ${directory} is not an extension: ${message}`);
           showErrorNotification(
             <p>
               <em>{directory}</em>
@@ -66,6 +63,7 @@ const installFromDirectoryInjectable = getInjectable({
           return;
         }
 
+        const manifest = read.response;
         const id = manifest.name;
         const displayName = extensionDisplayName(manifest.name, manifest.version);
         const currentState = installStateStore.getInstallationState(id);
@@ -81,36 +79,70 @@ const installFromDirectoryInjectable = getInjectable({
         }
 
         const installedExtension = extensionLoader.getExtensionById(id);
+        const isLoadedFromHere =
+          installedExtension?.isManaged === false && installedExtension.absolutePath === directory;
 
-        if (installedExtension?.isEnabled) {
-          return void showErrorNotification(
-            <div className="flex flex-col gap-2">
-              <b>Extension is active:</b>
-              <p>
-                <em>{`${manifest.name}@${installedExtension.manifest.version}`}</em>
-                {" is installed and active."}
-              </p>
-              <p>{"Disable or uninstall it first, then register this directory."}</p>
-            </div>,
+        // Registering it again would change nothing: the directory is already
+        // what runs, and a rebuild in it is reloaded on its own.
+        if (installedExtension?.isEnabled && isLoadedFromHere) {
+          return void showInfoNotification(
+            <p>
+              {"Extension "}
+              <b>{extensionDisplayName(manifest.name, installedExtension.manifest.version)}</b>
+              {" is already loaded from "}
+              <code>{directory}</code>
+              {", and is reloaded whenever it is rebuilt there."}
+            </p>,
           );
         }
+
+        const replaced = installedExtension && !isLoadedFromHere ? installedExtension : undefined;
+        // A directory in place of what is enabled is always a replacement, even
+        // of the same version: the build is not the same, and neither is its
+        // verification. The directory already loaded is handled above.
+        const enabledVersion = replaced?.isEnabled ? replaced.manifest.version : undefined;
 
         const proceed = await confirm({
           message: (
             <div className="flex flex-col gap-2">
               <p>
-                {"Load the extension "}
-                <b>{displayName}</b>
+                {!enabledVersion ? (
+                  <>
+                    {"Load the extension "}
+                    <b>{displayName}</b>
+                  </>
+                ) : (
+                  <>
+                    {"Replace "}
+                    <b>{extensionDisplayName(manifest.name, enabledVersion)}</b>
+                    {replaced?.isManaged === false && (
+                      <>
+                        {" from "}
+                        <code>{replaced.absolutePath}</code>
+                      </>
+                    )}
+                    {" with "}
+                    <b>{displayName}</b>
+                  </>
+                )}
                 {" from "}
                 <code>{directory}</code>?
               </p>
               <p>
                 {"It stays where it is and is loaded from there, so it is not verified and changes with the directory."}
               </p>
+              {replaced && (
+                <p>
+                  <b>Warning:</b>
+                  {enabledVersion
+                    ? ` ${manifest.name}@${enabledVersion} is enabled and will be disabled and replaced by ${displayName}.`
+                    : ` ${manifest.name}@${replaced.manifest.version} will be replaced by this installation.`}
+                </p>
+              )}
             </div>
           ),
           labelCancel: "Cancel",
-          labelOk: "Install",
+          labelOk: enabledVersion ? "Replace" : "Install",
         });
 
         if (!proceed) {
@@ -119,17 +151,37 @@ const installFromDirectoryInjectable = getInjectable({
 
         installStateStore.setInstalling(id);
 
+        // Read again: the extension may have been enabled or disabled while
+        // the dialog was open.
+        const installedNow = extensionLoader.getExtensionById(id);
+        const disabledVersion = installedNow?.isEnabled ? installedNow.manifest.version : undefined;
+
         try {
-          await activateInstalledBuild({
+          // The build which ran has to be gone from both processes before
+          // main records this directory in its place, which removes the
+          // directory of a managed build. See `attemptInstall`.
+          if (installedNow) {
+            if (disabledVersion) {
+              await extensionLoader.setIsEnabled(id, false);
+            }
+
+            await extensionLoader.whenTornDown(id);
+          }
+
+          const activated = await requestActivateInstalledBuild({
             name: id,
             path: directory,
             source: { kind: "directory", path: directory },
             verified: false,
           });
 
+          if (!activated.callWasSuccessful) {
+            throw new Error(activated.error);
+          }
+
           await when(() => extensionLoader.userExtensions.get().has(id), { timeout: 10_000 });
 
-          extensionLoader.setIsEnabled(id, true);
+          await extensionLoader.setIsEnabled(id, true);
 
           showInfoNotification(
             <p>
@@ -144,12 +196,14 @@ const installFromDirectoryInjectable = getInjectable({
 
           logger.info(`[EXTENSION-INSTALL]: registering ${directory} has failed: ${message}`, { error });
           showErrorNotification(
-            <p>
-              {"Installing extension "}
-              <b>{displayName}</b>
-              {" has failed: "}
-              <em>{message}</em>
-            </p>,
+            <div className="flex flex-col gap-2">
+              <p>
+                {installFailureSubject(manifest.name, manifest.version, disabledVersion)}
+                {" has failed: "}
+                <em>{message}</em>
+              </p>
+              {disabledVersion && <p>{disabledForReinstallNote(manifest.name, disabledVersion)}</p>}
+            </div>,
           );
         } finally {
           installStateStore.clearInstalling(id);

@@ -1,3 +1,12 @@
+/**
+ * Copyright (c) Freelens Authors. All rights reserved.
+ * Copyright (c) OpenLens Authors. All rights reserved.
+ * Licensed under MIT License. See LICENSE in root directory for more information.
+ */
+
+// Before every other import: see ../common/fault-signal-guard.ts.
+import "../common/install-fault-signal-guard";
+
 import "@freelensapp/core/styles";
 import "@freelensapp/button/styles";
 import "@freelensapp/error-boundary/styles";
@@ -77,8 +86,8 @@ startApplication();
 // The renderer gets `{ Common, Renderer }`; main gets `{ Common, Main }`.
 // The global's ambient type lives in `../freelens-extension-api.ts`.
 //
-// #2450: alongside the namespaces, the renderer publishes all eight singletons
-// of the contract -- the modules an extension must share with the host rather
+// Alongside the namespaces, the renderer publishes every singleton of
+// the contract -- the modules an extension must share with the host rather
 // than bundle. `packages/core/src/extensions/api-globals/renderer-singletons.ts`
 // says which and why; main publishes only the subset it has.
 //

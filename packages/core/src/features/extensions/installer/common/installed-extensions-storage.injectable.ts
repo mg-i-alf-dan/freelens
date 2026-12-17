@@ -5,9 +5,9 @@
 
 import { isDefined } from "@freelensapp/utilities";
 import { getInjectable } from "@ogre-tools/injectable";
-import { action, comparer, toJS } from "mobx";
+import { action, compareStructural, toJS } from "mobx";
 import storeMigrationVersionInjectable from "../../../../common/vars/store-migration-version.injectable";
-import createPersistentStorageInjectable from "../../../persistent-storage/common/create.injectable";
+import { createCorePersistentStorageInjectionToken } from "../../../persistent-storage/common/core-storage";
 import { installedExtensionEntryModel } from "./installed-extensions";
 import installedExtensionsStateInjectable from "./installed-extensions-state.injectable";
 
@@ -27,7 +27,7 @@ interface InstalledExtensionsStorageModel {
 const installedExtensionsPersistentStorageInjectable = getInjectable({
   id: "installed-extensions-persistent-storage",
   instantiate: (di) => {
-    const createPersistentStorage = di.inject(createPersistentStorageInjectable);
+    const createPersistentStorage = di.inject(createCorePersistentStorageInjectionToken);
     const state = di.inject(installedExtensionsStateInjectable);
 
     return createPersistentStorage<InstalledExtensionsStorageModel>({
@@ -36,7 +36,7 @@ const installedExtensionsPersistentStorageInjectable = getInjectable({
       // The entries are replaced wholesale on every change, so identity
       // comparison would write the file on every unrelated observable read.
       syncOptions: {
-        equals: comparer.structural,
+        equals: compareStructural,
       },
       fromStore: action(({ extensions: rawExtensions = [] }) => {
         const extensions = rawExtensions

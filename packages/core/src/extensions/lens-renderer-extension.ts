@@ -6,6 +6,7 @@
 
 import { loggerInjectionToken } from "@freelensapp/logger";
 import catalogCategoryRegistryInjectable from "../common/catalog/category-registry.injectable";
+import requestExtensionDataFolderInjectable from "../features/file-system-provisioner/renderer/request-extension-data-folder.injectable";
 import navigateToPreferencesInjectable from "../features/preferences/common/navigate-to-preferences.injectable";
 import catalogEntityRegistryInjectable from "../renderer/api/catalog/entity/registry.injectable";
 import { getExtensionRoutePath } from "../renderer/routes/for-extension";
@@ -13,7 +14,6 @@ import getExtensionPageParametersInjectable from "../renderer/routes/get-extensi
 import navigateToRouteInjectable from "../renderer/routes/navigate-to-route.injectable";
 import routesInjectable from "../renderer/routes/routes.injectable";
 import { getEnvironmentSpecificDiForExtensionApi } from "./extension-api-di";
-import ensureHashedDirectoryForExtensionInjectable from "./extension-loader/file-system-provisioner-store/ensure-hashed-directory-for-extension.injectable";
 import { Disposers, LensExtension } from "./lens-extension";
 
 import type { ClusterFrameChildComponent } from "@freelensapp/react-application";
@@ -32,6 +32,8 @@ import type { AdditionalCategoryColumnRegistration } from "../renderer/component
 import type { CustomCategoryViewRegistration } from "../renderer/components/catalog/custom-views";
 import type { CatalogEntityDetailRegistration } from "../renderer/components/catalog/entity-details/token";
 import type { CommandRegistration } from "../renderer/components/command-palette/registered-commands/commands";
+import type { CustomResourceRegistration } from "../renderer/components/custom-resource-definitions/custom-resource-registration";
+import type { CustomResourceColumnsRegistration } from "../renderer/components/custom-resources/custom-resource-columns-registration";
 import type { EntitySettingRegistration } from "../renderer/components/entity-settings/extension-registrator.injectable";
 import type { KubeObjectDetailRegistration } from "../renderer/components/kube-object-details/kube-object-detail-registration";
 import type { KubeObjectMenuRegistration } from "../renderer/components/kube-object-menu/kube-object-menu-registration";
@@ -76,16 +78,33 @@ export class LensRendererExtension extends LensExtension {
   kubeObjectHandlers: KubeObjectHandlerRegistration[] = [];
 
   /**
+   * The model classes of the custom resources this extension presents with
+   * pages of its own. While the extension is enabled, the Custom Resources tree
+   * of the cluster sidebar leaves them out; their definitions stay in the
+   * Definitions list.
+   */
+  customResources: CustomResourceRegistration[] = [];
+
+  /**
+   * How the host shows the printer columns of custom resources, in their
+   * details and in their list: a column rendered with a component of the
+   * extension's, or hidden. `Renderer.K8sApi.columnsFor` builds an entry from
+   * a model class. A column no entry names shows as the host shows it.
+   */
+  customResourceColumns: CustomResourceColumnsRegistration[] = [];
+
+  /**
    * @ignore
    */
-  protected declare readonly dependencies: LensRendererExtensionDependencies;
+  declare protected readonly dependencies: LensRendererExtensionDependencies;
 
   constructor(extension: InstalledExtension) {
     const di = getEnvironmentSpecificDiForExtensionApi("renderer");
     const deps: LensRendererExtensionDependencies = {
       getExtensionPageParameters: di.inject(getExtensionPageParametersInjectable),
       navigateToRoute: di.inject(navigateToRouteInjectable),
-      ensureHashedDirectoryForExtension: di.inject(ensureHashedDirectoryForExtensionInjectable),
+      // Main names and creates the folder, so every process gets the same one
+      ensureHashedDirectoryForExtension: di.inject(requestExtensionDataFolderInjectable),
       categoryRegistry: di.inject(catalogCategoryRegistryInjectable),
       entityRegistry: di.inject(catalogEntityRegistryInjectable),
       routes: di.inject(routesInjectable),
@@ -136,6 +155,9 @@ export class LensRendererExtension extends LensExtension {
    * preference items registered by this extension through `appPreferences`.
    * It always navigates to this extension's preferences, never to the
    * generic preferences or to another extension's preferences.
+   *
+   * It works from any frame: called in a cluster frame, it navigates the root
+   * frame, where the preferences live.
    */
   navigateToPreferences() {
     this.dependencies.navigateToPreferences(this.sanitizedExtensionId);
