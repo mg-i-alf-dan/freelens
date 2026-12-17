@@ -3,10 +3,14 @@
  * Licensed under MIT License. See LICENSE in root directory for more information.
  */
 
+import { httpPortOf } from "@freelensapp/prometheus";
 import thanosPrometheusProviderInjectable from "@freelensapp/prometheus/src/thanos-provider.injectable";
 import { createContainer } from "@ogre-tools/injectable";
+import { beforeEach, describe, expect, it } from "vitest";
 
 import type { PrometheusProvider } from "@freelensapp/prometheus";
+
+import type { CoreV1Api } from "@kubernetes/client-node";
 
 const clusterMetricNames = [
   "memoryUsage",
@@ -92,5 +96,74 @@ describe("thanos prometheus provider, cluster category", () => {
 
     expect(queryOf(opts, "fsSize")).toContain(`mountpoint=~"/"`);
     expect(queryOf(opts, "fsUsage")).toContain(`mountpoint=~"/"`);
+  });
+});
+
+describe("thanos prometheus provider, service", () => {
+  let thanos: PrometheusProvider;
+
+  beforeEach(() => {
+    const di = createContainer("thanos-provider-service-test");
+
+    di.register(thanosPrometheusProviderInjectable);
+    thanos = di.inject(thanosPrometheusProviderInjectable);
+  });
+
+  it("uses the HTTP port of a Thanos Query service that lists its gRPC port first", async () => {
+    const client = {
+      listServiceForAllNamespaces: async () => ({
+        items: [
+          {
+            metadata: { namespace: "monitoring", name: "thanos-query" },
+            spec: {
+              ports: [
+                { name: "grpc", port: 10901 },
+                { name: "http", port: 9090 },
+              ],
+            },
+          },
+        ],
+      }),
+    } as unknown as CoreV1Api;
+
+    await expect(thanos.getPrometheusService(client)).resolves.toEqual({
+      kind: "thanos",
+      namespace: "monitoring",
+      service: "thanos-query",
+      port: 9090,
+    });
+  });
+});
+
+describe("the HTTP port of a service", () => {
+  it.each([
+    [
+      "the port named http",
+      [
+        { name: "grpc", port: 10901 },
+        { name: "http", port: 10902 },
+      ],
+      10902,
+    ],
+    [
+      "the port named web",
+      [
+        { name: "grpc", port: 10901 },
+        { name: "web", port: 9090 },
+      ],
+      9090,
+    ],
+    [
+      "the first port not named for gRPC",
+      [
+        { name: "grpc", port: 10901 },
+        { name: "query", port: 9091 },
+      ],
+      9091,
+    ],
+    ["the first port when none has a name", [{ port: 9090 }, { port: 10901 }], 9090],
+    ["the first port when every one is named for gRPC", [{ name: "grpc", port: 10901 }], 10901],
+  ])("is %s", (_name, ports, port) => {
+    expect(httpPortOf(ports)).toBe(port);
   });
 });

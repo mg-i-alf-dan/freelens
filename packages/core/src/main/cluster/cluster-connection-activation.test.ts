@@ -118,6 +118,7 @@ describe("ClusterConnection activation", () => {
     di.override(prometheusHandlerInjectable, () => ({
       getPrometheusDetails: vi.fn(),
       setupPrometheus: vi.fn(),
+      forgetPrometheusService: vi.fn(),
     }));
 
     restartMock = vi.fn(

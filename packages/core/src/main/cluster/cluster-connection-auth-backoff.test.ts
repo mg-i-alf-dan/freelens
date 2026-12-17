@@ -83,6 +83,7 @@ describe("ClusterConnection auth failure backoff", () => {
     di.override(prometheusHandlerInjectable, () => ({
       getPrometheusDetails: vi.fn(),
       setupPrometheus: vi.fn(),
+      forgetPrometheusService: vi.fn(),
     }));
 
     proxyManagerMock = {

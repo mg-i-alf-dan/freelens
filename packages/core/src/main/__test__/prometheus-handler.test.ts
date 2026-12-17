@@ -7,9 +7,10 @@
 import { prometheusProviderInjectionToken } from "@freelensapp/prometheus";
 import { getInjectable } from "@ogre-tools/injectable";
 import { runInAction } from "mobx";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import directoryForUserDataInjectable from "../../common/app-paths/directory-for-user-data/directory-for-user-data.injectable";
 import { Cluster } from "../../common/cluster/cluster";
+import { prometheusServiceTtlMs } from "../cluster/prometheus-handler/prometheus-handler";
 import prometheusHandlerInjectable from "../cluster/prometheus-handler/prometheus-handler.injectable";
 import createFreelensK8sProxyInjectable from "../freelens-k8s-proxy/create-freelens-k8s-proxy.injectable";
 import freelensProxyPortInjectable from "../freelens-proxy/freelens-proxy-port.injectable";
@@ -19,6 +20,7 @@ import { getDiForUnitTesting } from "../getDiForUnitTesting";
 import type { PrometheusProvider } from "@freelensapp/prometheus";
 
 import type { DiContainer } from "@ogre-tools/injectable";
+import type { Mock } from "vitest";
 
 enum ServiceResult {
   Success,
@@ -239,6 +241,103 @@ describe("PrometheusHandler", () => {
       const details = await di.inject(prometheusHandlerInjectable, cluster).getPrometheusDetails();
 
       expect(details.provider.kind === "id_success_0");
+    });
+  });
+
+  describe("caching the service found", () => {
+    let getPrometheusService: Mock<PrometheusProvider["getPrometheusService"]>;
+
+    beforeEach(() => {
+      getPrometheusService = vi.fn<PrometheusProvider["getPrometheusService"]>(async () => ({
+        kind: "some-kind",
+        namespace: "monitoring",
+        port: 9090,
+        service: "x",
+      }));
+
+      runInAction(() => {
+        di.register(
+          getInjectable({
+            id: "test-prometheus-provider-counted",
+            injectionToken: prometheusProviderInjectionToken,
+            instantiate: (): PrometheusProvider => ({
+              ...createTestPrometheusProvider("some-kind", ServiceResult.Success),
+              getPrometheusService,
+            }),
+          }),
+        );
+      });
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("looks for the service once for the requests that follow", async () => {
+      const handler = di.inject(prometheusHandlerInjectable, cluster);
+
+      await handler.getPrometheusDetails();
+      await handler.getPrometheusDetails();
+      await handler.getPrometheusDetails();
+
+      expect(getPrometheusService).toHaveBeenCalledTimes(1);
+    });
+
+    it("shares one search among the requests that arrive together", async () => {
+      const handler = di.inject(prometheusHandlerInjectable, cluster);
+
+      await Promise.all([
+        handler.getPrometheusDetails(),
+        handler.getPrometheusDetails(),
+        handler.getPrometheusDetails(),
+      ]);
+
+      expect(getPrometheusService).toHaveBeenCalledTimes(1);
+    });
+
+    it("looks again once the service is forgotten", async () => {
+      const handler = di.inject(prometheusHandlerInjectable, cluster);
+
+      await handler.getPrometheusDetails();
+      handler.forgetPrometheusService();
+      await handler.getPrometheusDetails();
+
+      expect(getPrometheusService).toHaveBeenCalledTimes(2);
+    });
+
+    it("looks again when the preferences of the provider change", async () => {
+      const handler = di.inject(prometheusHandlerInjectable, cluster);
+
+      await handler.getPrometheusDetails();
+      runInAction(() => {
+        cluster.preferences.prometheusProvider = { type: "some-kind" };
+      });
+      await handler.getPrometheusDetails();
+
+      expect(getPrometheusService).toHaveBeenCalledTimes(2);
+    });
+
+    it("looks again once the service found has expired", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+
+      const handler = di.inject(prometheusHandlerInjectable, cluster);
+
+      await handler.getPrometheusDetails();
+      vi.setSystemTime(Date.now() + prometheusServiceTtlMs);
+      await handler.getPrometheusDetails();
+
+      expect(getPrometheusService).toHaveBeenCalledTimes(2);
+    });
+
+    it("does not keep a search that failed", async () => {
+      getPrometheusService.mockRejectedValueOnce(new Error("some-error"));
+
+      const handler = di.inject(prometheusHandlerInjectable, cluster);
+
+      await expect(handler.getPrometheusDetails()).rejects.toThrow();
+      await handler.getPrometheusDetails();
+
+      expect(getPrometheusService).toHaveBeenCalledTimes(2);
     });
   });
 });

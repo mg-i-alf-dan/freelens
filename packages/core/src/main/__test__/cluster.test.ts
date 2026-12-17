@@ -46,6 +46,7 @@ describe("create clusters", () => {
     di.override(prometheusHandlerInjectable, () => ({
       getPrometheusDetails: vi.fn(),
       setupPrometheus: vi.fn(),
+      forgetPrometheusService: vi.fn(),
     }));
 
     writeJsonSync("/kind-config.yml", {

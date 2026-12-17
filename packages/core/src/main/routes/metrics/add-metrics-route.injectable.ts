@@ -334,6 +334,9 @@ const addMetricsRouteInjectable = getRouteInjectable({
 
         prometheusMetadata.success = false;
         logFailure(cluster, error);
+        // The service that was found may be gone: the next request looks for it again rather than for its cached
+        // address.
+        prometheusHandler.forgetPrometheusService();
 
         return { response: {} };
       } finally {

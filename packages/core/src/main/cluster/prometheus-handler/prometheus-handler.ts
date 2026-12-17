@@ -43,7 +43,20 @@ interface Dependencies {
 export interface ClusterPrometheusHandler {
   setupPrometheus(preferences?: ClusterPrometheusPreferences): void;
   getPrometheusDetails(): Promise<PrometheusDetails>;
+
+  /**
+   * Drops the service found last, so that the next request looks for it again: for when the queries sent to it all
+   * failed, as they do once the service has moved.
+   */
+  forgetPrometheusService(): void;
 }
+
+/**
+ * How long a service that was found is used before it is looked for again. Looking for it lists the services of
+ * every namespace once per selector of every candidate provider, and the views ask for metrics several times a
+ * minute.
+ */
+export const prometheusServiceTtlMs = 5 * 60 * 1000;
 
 // Build the Kubernetes service-proxy path. If HTTPS is requested, use the
 // "https:" prefix before the service name per K8s API conventions.
@@ -90,7 +103,38 @@ export const createClusterPrometheusHandler = (...args: [Dependencies, Cluster])
     return sortForAutoDetection(prometheusProviders.get());
   };
 
-  const getPrometheusService = async (): Promise<PrometheusService> => {
+  /**
+   * The service found last, with the preferences it was found for. Requests that arrive while it is being looked
+   * for share the search.
+   */
+  let found: { preferences: string; foundAt: number; service: Promise<PrometheusService> } | undefined;
+
+  const preferencesOfService = () =>
+    JSON.stringify([cluster.preferences.prometheusProvider?.type ?? null, cluster.preferences.prometheus ?? null]);
+
+  const getPrometheusService = (): Promise<PrometheusService> => {
+    const preferences = preferencesOfService();
+    const now = Date.now();
+
+    if (found && found.preferences === preferences && now - found.foundAt < prometheusServiceTtlMs) {
+      return found.service;
+    }
+
+    const service = findPrometheusService();
+    const current = { preferences, foundAt: now, service };
+
+    found = current;
+    // A search that failed is not kept: the next request looks again.
+    service.catch(() => {
+      if (found === current) {
+        found = undefined;
+      }
+    });
+
+    return service;
+  };
+
+  const findPrometheusService = async (): Promise<PrometheusService> => {
     setupPrometheus(cluster.preferences);
 
     if (prometheus && prometheusProvider) {
@@ -139,5 +183,8 @@ export const createClusterPrometheusHandler = (...args: [Dependencies, Cluster])
   return {
     setupPrometheus,
     getPrometheusDetails,
+    forgetPrometheusService: () => {
+      found = undefined;
+    },
   };
 };

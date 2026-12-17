@@ -7,7 +7,7 @@
 import { isRequestError } from "@freelensapp/utilities";
 import { getInjectionToken } from "@ogre-tools/injectable";
 
-import type { CoreV1Api } from "@kubernetes/client-node";
+import type { CoreV1Api, V1ServicePort } from "@kubernetes/client-node";
 
 export interface PrometheusService extends PrometheusServiceInfo {
   kind: string;
@@ -73,9 +73,41 @@ export const createPrometheusProvider = ({
   },
 });
 
+type PickPort = (ports: V1ServicePort[]) => number;
+
+const firstPort: PickPort = (ports) => ports[0].port;
+
+/**
+ * The port that serves the HTTP API of a service that also has others, such as the gRPC port of Thanos Query, which
+ * kube-thanos lists first: the one named for HTTP, or else the first that is not named for gRPC.
+ */
+export const httpPortOf: PickPort = (ports) => {
+  const named = (pattern: RegExp) => ports.find((port) => port.name !== undefined && pattern.test(port.name));
+
+  return (named(/^(https?|web)$/i) ?? ports.find((port) => !/grpc/i.test(port.name ?? "")) ?? ports[0]).port;
+};
+
 export async function findFirstNamespacedService(
   client: CoreV1Api,
   ...selectors: string[]
+): Promise<PrometheusServiceInfo> {
+  return findFirstService(client, firstPort, selectors);
+}
+
+/**
+ * As findFirstNamespacedService, but with the port that serves HTTP rather than the first one of the service.
+ */
+export async function findFirstNamespacedHttpService(
+  client: CoreV1Api,
+  ...selectors: string[]
+): Promise<PrometheusServiceInfo> {
+  return findFirstService(client, httpPortOf, selectors);
+}
+
+async function findFirstService(
+  client: CoreV1Api,
+  pickPort: PickPort,
+  selectors: string[],
 ): Promise<PrometheusServiceInfo> {
   try {
     for (const labelSelector of selectors) {
@@ -83,11 +115,11 @@ export async function findFirstNamespacedService(
         items: [service],
       } = await client.listServiceForAllNamespaces({ labelSelector });
 
-      if (service?.metadata?.namespace && service.metadata.name && service.spec?.ports) {
+      if (service?.metadata?.namespace && service.metadata.name && service.spec?.ports?.length) {
         return {
           namespace: service.metadata.namespace,
           service: service.metadata.name,
-          port: service.spec.ports[0].port,
+          port: pickPort(service.spec.ports),
         };
       }
     }

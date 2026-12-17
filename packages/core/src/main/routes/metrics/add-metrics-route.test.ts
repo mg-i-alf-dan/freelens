@@ -16,6 +16,7 @@ import type { Logger } from "@freelensapp/logger";
 import type { PrometheusProvider } from "@freelensapp/prometheus";
 
 import type { DiContainer } from "@ogre-tools/injectable";
+import type { Mock } from "vitest";
 
 import type { ClusterPrometheusHandler } from "../../cluster/prometheus-handler/prometheus-handler";
 
@@ -60,6 +61,7 @@ describe("the metrics route", () => {
   let cluster: Cluster;
   let getPrometheusDetails: ClusterPrometheusHandler["getPrometheusDetails"];
   let getMetrics: (...args: unknown[]) => Promise<unknown>;
+  let forgetPrometheusService: Mock;
 
   const request = () =>
     di.inject(addMetricsRouteInjectable).handler({ cluster, payload: "up", query: new URLSearchParams() } as never);
@@ -69,11 +71,13 @@ describe("the metrics route", () => {
     logger = { debug: vi.fn(), error: vi.fn(), info: vi.fn(), silly: vi.fn(), warn: vi.fn() } as unknown as Logger;
     getPrometheusDetails = async () => ({ prometheusPath: "monitoring/services/prometheus-operated:9090", provider });
     getMetrics = async () => ({});
+    forgetPrometheusService = vi.fn();
 
     di.override(loggerInjectionToken, () => logger);
     di.override(prometheusHandlerInjectable, () => ({
       setupPrometheus: () => {},
       getPrometheusDetails: () => getPrometheusDetails(),
+      forgetPrometheusService,
     }));
     di.override(
       getMetricsInjectable,
@@ -224,6 +228,7 @@ describe("the metrics route", () => {
         fsSize: result("fsSize"),
       });
       expect(cluster.metadata.prometheus).toMatchObject({ success: true });
+      expect(forgetPrometheusService).not.toHaveBeenCalled();
       expect(logger.warn).toHaveBeenCalledWith("[METRICS-ROUTE]: query failed for clusterId=some-cluster-id", {
         query: "workloadMemoryUsage",
         status: 422,
@@ -241,6 +246,16 @@ describe("the metrics route", () => {
       expect(response).toEqual({});
       expect(cluster.metadata.prometheus).toMatchObject({ success: false });
       expect(logger.warn).toHaveBeenCalledTimes(1);
+    });
+
+    it("makes the handler look for the service again when every query fails", async () => {
+      getMetrics = async () => {
+        throw await requestError(403, forbidden);
+      };
+
+      await requestNamed("fsUsage", "fsSize");
+
+      expect(forgetPrometheusService).toHaveBeenCalledTimes(1);
     });
   });
 

@@ -7,7 +7,7 @@ import { getInjectable } from "@ogre-tools/injectable";
 import { getHelmLikeQueryFor } from "./helm-provider.injectable";
 import {
   createPrometheusProvider,
-  findFirstNamespacedService,
+  findFirstNamespacedHttpService,
   nodeFilter,
   nodeFilterAdditive,
   prometheusProviderInjectionToken,
@@ -95,7 +95,7 @@ const thanosPrometheusProviderInjectable = getInjectable({
       isConfigurable: true,
       getQuery: getThanosLikeQueryFor({ rateAccuracy: "5m" }),
       getService: (client) =>
-        findFirstNamespacedService(
+        findFirstNamespacedHttpService(
           client,
           "app.kubernetes.io/name=thanos-query",
           "app.kubernetes.io/name=thanos,app.kubernetes.io/component=query",
